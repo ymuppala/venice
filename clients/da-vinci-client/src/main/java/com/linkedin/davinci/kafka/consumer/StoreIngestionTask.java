@@ -1816,6 +1816,10 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     return this.failedPartitions;
   }
 
+  protected boolean hasPartitionFailure(PartitionConsumptionState pcs) {
+    return failedPartitions.contains(pcs.getPartition()) || pcs.isErrorReported();
+  }
+
   private void processIngestionException() {
     partitionIngestionExceptionList.forEach(partitionExceptionInfo -> {
       int exceptionPartition = partitionExceptionInfo.getPartitionId();

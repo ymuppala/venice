@@ -166,7 +166,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.LogManager;
@@ -3205,16 +3204,18 @@ public class LeaderFollowerStoreIngestionTaskTest {
 
   @DataProvider(name = "postEopDolCases")
   public Object[][] postEopDolCases() {
-    // Case, hybrid, EOP received, version-level config, version incremental, store incremental, writer initialized,
-    // send DoL.
-    return new Object[][] { { "completed batch", false, true, true, false, false, false, false },
-        { "completed batch with writer", false, true, true, false, false, true, false },
-        { "batch before EOP", false, false, true, false, false, false, true },
-        { "hybrid after EOP", true, true, true, false, false, false, true },
-        { "incremental version after EOP", false, true, true, true, false, false, true },
-        { "legacy incremental store after EOP", false, true, false, false, true, false, true },
-        { "batch version with incremental store", false, true, true, false, true, false, false },
-        { "legacy batch store after EOP", false, true, false, false, false, false, false } };
+    // Case, hybrid, EOP, completion reported, version-level config, version incremental, store incremental,
+    // writer initialized, send DoL.
+    return new Object[][] { { "completed batch", false, true, true, true, false, false, false, false },
+        { "completed batch with writer", false, true, true, true, false, false, true, false },
+        { "batch before EOP", false, false, false, true, false, false, false, true },
+        { "batch finalization pending", false, true, false, true, false, false, false, true },
+        { "completion without EOP", false, false, true, true, false, false, false, true },
+        { "hybrid after EOP", true, true, true, true, false, false, false, true },
+        { "incremental version after EOP", false, true, true, true, true, false, false, true },
+        { "legacy incremental store after EOP", false, true, true, false, false, true, false, true },
+        { "batch version with incremental store", false, true, true, true, false, true, false, false },
+        { "legacy batch store after EOP", false, true, true, false, false, false, false, false } };
   }
 
   @Test(dataProvider = "postEopDolCases")
@@ -3222,6 +3223,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
       String testCase,
       boolean isHybrid,
       boolean endOfPushReceived,
+      boolean completionReported,
       boolean useVersionLevelIncrementalPush,
       boolean versionIncrementalPush,
       boolean storeIncrementalPush,
@@ -3250,6 +3252,9 @@ public class LeaderFollowerStoreIngestionTaskTest {
         false,
         false,
         "test-region");
+    if (completionReported) {
+      pcs.completionReported();
+    }
     DolStamp previousStamp = new DolStamp(1L, "previous-writer");
     pcs.setDolState(previousStamp);
     leaderFollowerStoreIngestionTask.addPartitionConsumptionState(0, pcs);
@@ -3272,7 +3277,6 @@ public class LeaderFollowerStoreIngestionTaskTest {
     leaderFollowerStoreIngestionTask.processConsumerAction(action, mockStore);
 
     assertEquals(pcs.getLeaderFollowerState(), LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER, testCase);
-    assertEquals(pcs.shouldDrainBeforePromotion(), !expectDoL, testCase);
     assertEquals(lazyWriter.isPresent(), writerInitialized || expectDoL, testCase);
     if (expectDoL) {
       verify(writer).closePartition(0);
@@ -3285,8 +3289,8 @@ public class LeaderFollowerStoreIngestionTaskTest {
     }
   }
 
-  @Test
-  public void testBatchPromotionWaitsForInFlightRecordAfterUnsubscribe() throws Exception {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testBatchPromotionUsesReplicaStatusInsteadOfLastRecordFuture(boolean failed) throws Exception {
     setUp();
     LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
     PubSubTopicPartition tp = new PubSubTopicPartitionImpl(task.getVersionTopic(), 0);
@@ -3297,33 +3301,29 @@ public class LeaderFollowerStoreIngestionTaskTest {
         new PartitionConsumptionState(tp, offset, context, false, false, false, false, "test-region");
     pcs.setLeaderFollowerState(LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER);
     pcs.setLatestMessageConsumedTimestampInMs(0);
-    pcs.setDrainBeforePromotion(true);
     task.addPartitionConsumptionState(0, pcs);
     doNothing().when(task).unsubscribeFromTopic(tp.getPubSubTopic(), pcs);
     doNothing().when(task).restoreProducerStatesForLeaderConsumption(0);
     doNothing().when(task).startConsumingAsLeader(pcs);
     doReturn(mock(StoragePartitionConfig.class)).when(task).getStoragePartitionConfig(pcs);
-
-    CompletableFuture<Void> lastRecord = mock(CompletableFuture.class);
-    pcs.setLastQueuedRecordPersistedFuture(lastRecord);
-    doThrow(new TimeoutException()).doReturn(null).when(lastRecord).get(anyLong(), eq(TimeUnit.MILLISECONDS));
-    InOrder order = inOrder(task, mockStoreBufferService, lastRecord, task.storageEngine);
-    Assert.assertThrows(VeniceException.class, task::checkLongRunningTaskState);
-    order.verify(task).unsubscribeFromTopic(tp.getPubSubTopic(), pcs);
-    order.verify(mockStoreBufferService).drainBufferedRecordsFromTopicPartition(eq(tp), anyLong());
-    order.verify(lastRecord).get(anyLong(), eq(TimeUnit.MILLISECONDS));
-    verify(task, never()).startConsumingAsLeader(pcs);
-    verify(task.storageEngine, never()).adjustStoragePartition(anyInt(), any(), any());
-    assertTrue(pcs.shouldDrainBeforePromotion());
+    CompletableFuture<Void> laterRecord =
+        failed ? CompletableFuture.completedFuture(null) : mock(CompletableFuture.class);
+    pcs.setLastQueuedRecordPersistedFuture(laterRecord);
+    if (failed) {
+      task.setIngestionException(0, new VeniceException("endBatchWrite failed"));
+    } else {
+      pcs.completionReported();
+    }
 
     task.checkLongRunningTaskState();
-    order.verify(task).unsubscribeFromTopic(tp.getPubSubTopic(), pcs);
-    order.verify(mockStoreBufferService).drainBufferedRecordsFromTopicPartition(eq(tp), anyLong());
-    order.verify(lastRecord).get(anyLong(), eq(TimeUnit.MILLISECONDS));
-    order.verify(task).startConsumingAsLeader(pcs);
-    order.verify(task.storageEngine)
+
+    verify(mockStoreBufferService, never()).drainBufferedRecordsFromTopicPartition(any(), anyLong());
+    if (!failed) {
+      verifyNoInteractions(laterRecord);
+    }
+    verify(task, times(failed ? 0 : 1)).startConsumingAsLeader(pcs);
+    verify(task.storageEngine, times(failed ? 0 : 1))
         .adjustStoragePartition(eq(0), eq(StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER), any());
-    assertFalse(pcs.shouldDrainBeforePromotion());
   }
 
   @Test
