@@ -723,10 +723,6 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           break;
 
         case IN_TRANSITION_FROM_STANDBY_TO_LEADER:
-          // The drainer can record a failure before checkIngestionProgress handles it on this thread.
-          if (partitionConsumptionState.isBatchOnly() && hasPartitionFailure(partitionConsumptionState)) {
-            break;
-          }
           if (canSwitchToLeaderTopic(partitionConsumptionState)) {
             LOGGER.info(
                 "Initiating promotion of replica: {} to leader for the partition. Unsubscribing from the current topic: {}",

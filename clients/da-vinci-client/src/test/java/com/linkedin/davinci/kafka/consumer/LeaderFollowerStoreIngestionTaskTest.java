@@ -59,8 +59,6 @@ import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.storage.chunking.RawBytesChunkingAdapter;
 import com.linkedin.davinci.store.DelegatingStorageEngine;
 import com.linkedin.davinci.store.StorageEngine;
-import com.linkedin.davinci.store.StoragePartitionAdjustmentTrigger;
-import com.linkedin.davinci.store.StoragePartitionConfig;
 import com.linkedin.davinci.store.record.ValueRecord;
 import com.linkedin.davinci.store.view.MaterializedViewWriter;
 import com.linkedin.davinci.store.view.VeniceViewWriter;
@@ -3210,6 +3208,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
         { "completed batch with writer", false, true, true, true, false, false, true, false },
         { "batch before EOP", false, false, false, true, false, false, false, true },
         { "batch finalization pending", false, true, false, true, false, false, false, true },
+        { "batch finalization pending with writer", false, true, false, true, false, false, true, true },
         { "completion without EOP", false, false, true, true, false, false, false, true },
         { "hybrid after EOP", true, true, true, true, false, false, false, true },
         { "incremental version after EOP", false, true, true, true, true, false, false, true },
@@ -3287,43 +3286,6 @@ public class LeaderFollowerStoreIngestionTaskTest {
       verifyNoInteractions(writer);
       assertNull(pcs.getDolState(), testCase);
     }
-  }
-
-  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
-  public void testBatchPromotionUsesReplicaStatusInsteadOfLastRecordFuture(boolean failed) throws Exception {
-    setUp();
-    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
-    PubSubTopicPartition tp = new PubSubTopicPartitionImpl(task.getVersionTopic(), 0);
-    PubSubContext context = new PubSubContext.Builder().build();
-    OffsetRecord offset = new OffsetRecord(AvroProtocolDefinition.PARTITION_STATE.getSerializer(), context);
-    offset.endOfPushReceived();
-    PartitionConsumptionState pcs =
-        new PartitionConsumptionState(tp, offset, context, false, false, false, false, "test-region");
-    pcs.setLeaderFollowerState(LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER);
-    pcs.setLatestMessageConsumedTimestampInMs(0);
-    task.addPartitionConsumptionState(0, pcs);
-    doNothing().when(task).unsubscribeFromTopic(tp.getPubSubTopic(), pcs);
-    doNothing().when(task).restoreProducerStatesForLeaderConsumption(0);
-    doNothing().when(task).startConsumingAsLeader(pcs);
-    doReturn(mock(StoragePartitionConfig.class)).when(task).getStoragePartitionConfig(pcs);
-    CompletableFuture<Void> laterRecord =
-        failed ? CompletableFuture.completedFuture(null) : mock(CompletableFuture.class);
-    pcs.setLastQueuedRecordPersistedFuture(laterRecord);
-    if (failed) {
-      task.setIngestionException(0, new VeniceException("endBatchWrite failed"));
-    } else {
-      pcs.completionReported();
-    }
-
-    task.checkLongRunningTaskState();
-
-    verify(mockStoreBufferService, never()).drainBufferedRecordsFromTopicPartition(any(), anyLong());
-    if (!failed) {
-      verifyNoInteractions(laterRecord);
-    }
-    verify(task, times(failed ? 0 : 1)).startConsumingAsLeader(pcs);
-    verify(task.storageEngine, times(failed ? 0 : 1))
-        .adjustStoragePartition(eq(0), eq(StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER), any());
   }
 
   @Test
