@@ -59,6 +59,8 @@ import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.storage.chunking.RawBytesChunkingAdapter;
 import com.linkedin.davinci.store.DelegatingStorageEngine;
 import com.linkedin.davinci.store.StorageEngine;
+import com.linkedin.davinci.store.StoragePartitionAdjustmentTrigger;
+import com.linkedin.davinci.store.StoragePartitionConfig;
 import com.linkedin.davinci.store.record.ValueRecord;
 import com.linkedin.davinci.store.view.MaterializedViewWriter;
 import com.linkedin.davinci.store.view.VeniceViewWriter;
@@ -164,6 +166,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.LogManager;
@@ -3269,6 +3272,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     leaderFollowerStoreIngestionTask.processConsumerAction(action, mockStore);
 
     assertEquals(pcs.getLeaderFollowerState(), LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER, testCase);
+    assertEquals(pcs.shouldDrainBeforePromotion(), !expectDoL, testCase);
     assertEquals(lazyWriter.isPresent(), writerInitialized || expectDoL, testCase);
     if (expectDoL) {
       verify(writer).closePartition(0);
@@ -3279,6 +3283,47 @@ public class LeaderFollowerStoreIngestionTaskTest {
       verifyNoInteractions(writer);
       assertNull(pcs.getDolState(), testCase);
     }
+  }
+
+  @Test
+  public void testBatchPromotionWaitsForInFlightRecordAfterUnsubscribe() throws Exception {
+    setUp();
+    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
+    PubSubTopicPartition tp = new PubSubTopicPartitionImpl(task.getVersionTopic(), 0);
+    PubSubContext context = new PubSubContext.Builder().build();
+    OffsetRecord offset = new OffsetRecord(AvroProtocolDefinition.PARTITION_STATE.getSerializer(), context);
+    offset.endOfPushReceived();
+    PartitionConsumptionState pcs =
+        new PartitionConsumptionState(tp, offset, context, false, false, false, false, "test-region");
+    pcs.setLeaderFollowerState(LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER);
+    pcs.setLatestMessageConsumedTimestampInMs(0);
+    pcs.setDrainBeforePromotion(true);
+    task.addPartitionConsumptionState(0, pcs);
+    doNothing().when(task).unsubscribeFromTopic(tp.getPubSubTopic(), pcs);
+    doNothing().when(task).restoreProducerStatesForLeaderConsumption(0);
+    doNothing().when(task).startConsumingAsLeader(pcs);
+    doReturn(mock(StoragePartitionConfig.class)).when(task).getStoragePartitionConfig(pcs);
+
+    CompletableFuture<Void> lastRecord = mock(CompletableFuture.class);
+    pcs.setLastQueuedRecordPersistedFuture(lastRecord);
+    doThrow(new TimeoutException()).doReturn(null).when(lastRecord).get(anyLong(), eq(TimeUnit.MILLISECONDS));
+    InOrder order = inOrder(task, mockStoreBufferService, lastRecord, task.storageEngine);
+    Assert.assertThrows(VeniceException.class, task::checkLongRunningTaskState);
+    order.verify(task).unsubscribeFromTopic(tp.getPubSubTopic(), pcs);
+    order.verify(mockStoreBufferService).drainBufferedRecordsFromTopicPartition(eq(tp), anyLong());
+    order.verify(lastRecord).get(anyLong(), eq(TimeUnit.MILLISECONDS));
+    verify(task, never()).startConsumingAsLeader(pcs);
+    verify(task.storageEngine, never()).adjustStoragePartition(anyInt(), any(), any());
+    assertTrue(pcs.shouldDrainBeforePromotion());
+
+    task.checkLongRunningTaskState();
+    order.verify(task).unsubscribeFromTopic(tp.getPubSubTopic(), pcs);
+    order.verify(mockStoreBufferService).drainBufferedRecordsFromTopicPartition(eq(tp), anyLong());
+    order.verify(lastRecord).get(anyLong(), eq(TimeUnit.MILLISECONDS));
+    order.verify(task).startConsumingAsLeader(pcs);
+    order.verify(task.storageEngine)
+        .adjustStoragePartition(eq(0), eq(StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER), any());
+    assertFalse(pcs.shouldDrainBeforePromotion());
   }
 
   @Test

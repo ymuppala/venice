@@ -145,6 +145,8 @@ public class PartitionConsumptionState {
    * stale reads are safe - they just delay completion detection until the next check.
    */
   private volatile DolStamp dolStamp = null;
+  // Owned by the ingestion thread for the current standby-to-leader transition.
+  private boolean drainBeforePromotion;
 
   /**
    * Optional per-partition ingestion monitor. Only non-null when a gRPC monitoring session is active.
@@ -256,7 +258,7 @@ public class PartitionConsumptionState {
    * the completeness end to end, since this field won't be set.
    * This field is useful for O/B/O model or for follower role since the server doesn't need to produce to local Kafka.
    */
-  private CompletableFuture<Void> lastQueuedRecordPersistedFuture;
+  private volatile CompletableFuture<Void> lastQueuedRecordPersistedFuture;
 
   /**
    * An in-memory state to track whether leader should skip processing the Kafka message. Leader will skip only if the
@@ -914,6 +916,14 @@ public class PartitionConsumptionState {
 
   public void clearDolState() {
     this.dolStamp = null;
+  }
+
+  boolean shouldDrainBeforePromotion() {
+    return drainBeforePromotion;
+  }
+
+  void setDrainBeforePromotion(boolean drainBeforePromotion) {
+    this.drainBeforePromotion = drainBeforePromotion;
   }
 
   public PartitionIngestionMonitor getIngestionMonitor() {

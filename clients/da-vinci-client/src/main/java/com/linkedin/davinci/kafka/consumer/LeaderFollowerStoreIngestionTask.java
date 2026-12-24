@@ -496,6 +496,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
               Utils.getReplicaId(topicName, partition));
           return;
         }
+        partitionConsumptionState.setDrainBeforePromotion(false);
         if (store.isMigrationDuplicateStore()) {
           partitionConsumptionState.setLeaderFollowerState(PAUSE_TRANSITION_FROM_STANDBY_TO_LEADER);
           LOGGER.warn(
@@ -734,6 +735,10 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
              */
             // unsubscribe from previous topic/partition
             unsubscribeFromTopic(versionTopic, partitionConsumptionState);
+            if (partitionConsumptionState.shouldDrainBeforePromotion()) {
+              drainBeforeBatchPromotion(partitionConsumptionState);
+              partitionConsumptionState.setDrainBeforePromotion(false);
+            }
 
             LOGGER.info(
                 "Starting promotion of replica: {} to leader for the partition, unsubscribed from current topic: {}",
@@ -1084,6 +1089,20 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     return true;
   }
 
+  private void drainBeforeBatchPromotion(PartitionConsumptionState pcs) throws InterruptedException {
+    // EOP is visible before endBatchWrite finishes. An empty queue alone can miss the record in flight.
+    super.waitForAllMessageToBeProcessedFromTopicPartition(pcs.getReplicaTopicPartition(), pcs);
+    CompletableFuture<Void> lastRecord = pcs.getLastQueuedRecordPersistedFuture();
+    if (lastRecord != null) {
+      try {
+        lastRecord.get(WAITING_TIME_FOR_LAST_RECORD_TO_BE_PROCESSED, MILLISECONDS);
+      } catch (ExecutionException | TimeoutException e) {
+        // Unlike a best-effort unsubscribe, promotion must not reopen storage after a failed drain.
+        throw new VeniceException("Failed to drain batch records before promoting " + pcs.getReplicaId(), e);
+      }
+    }
+  }
+
   /**
    * Initializes DoL state and sends DoL stamp to local VT during STANDBY to LEADER transition.
    *
@@ -1110,8 +1129,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         : store.isIncrementalPushEnabled();
     if (partitionConsumptionState.isBatchOnly() && partitionConsumptionState.isEndOfPushReceived()
         && !incrementalPushEnabled) {
-      // Completed batch versions do not need an upstream handover. Skip before closePartition can emit a segment
-      // record.
+      // Replace the DoL marker with a local drain after unsubscribe, before promotion can reopen storage.
+      partitionConsumptionState.setDrainBeforePromotion(true);
       return;
     }
 
